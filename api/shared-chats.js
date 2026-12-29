@@ -38,11 +38,14 @@ const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 
 const MAX_SHARED_CHATS_PER_USER = 50; // سقف امنیتی مشابه MAX_CHATS_PER_USER در api/chats.js
-const MAX_MESSAGE_CHARS = 8000;
+const MAX_MESSAGE_CHARS = 3000;
 // پیامی که فایل متنی ضمیمه دارد (بلوک <<<VC_FILE>>> از اپ) سقف بزرگ‌تری دارد
-const MAX_MESSAGE_WITH_FILES_CHARS = 120000;
+const MAX_MESSAGE_WITH_FILES_CHARS = 36000;
 // مجموع متن فایل‌هایی که از تاریخچه کامل برای ربات می‌رود (از جدید به قدیم)
-const MAX_HISTORY_FILE_CHARS = 200000;
+const MAX_HISTORY_FILE_CHARS = 40000;
+const MAX_HISTORY_MESSAGES = 30;
+// فایل و عکس فقط از این تعداد پیام آخر همیشه فرستاده می‌شود؛ قدیمی‌ترها در آرشیو می‌مانند
+const RECENT_FILE_MESSAGES = 6;
 // پاسخ ورسل سقف حدود 4.5MB دارد؛ بقیه‌ی پیام‌ها با poll بعدی می‌آیند
 const MAX_POLL_BYTES = 3 * 1000 * 1000;
 const FILE_BLOCK_RE = /<<<VC_FILE:([^\n]*)>>>\n[\s\S]*?\n<<<VC_END_FILE>>>/g;
@@ -62,11 +65,11 @@ const MAX_ATTACHMENTS_PER_MESSAGE = 4;
 const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 // فقط عکس‌های این‌قدر پیام اخیر برای ربات فرستاده می‌شود؛ وگرنه با یک
 // چت پر از عکس، حجم درخواست به Gemini (و زمان پاسخ) بی‌رویه بالا می‌رود.
-const MAX_IMAGES_TO_BOT = 6;
+const MAX_IMAGES_TO_BOT = 3;
 // PDF با base64 از سقف بدنه‌ی ورسل رد نشود
 const PDF_TYPE = 'application/pdf';
 const MAX_PDF_SIZE = 3 * 1024 * 1024;
-const MAX_PDFS_TO_BOT = 2;
+const MAX_PDFS_TO_BOT = 1;
 const ALLOWED_UPLOAD_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', PDF_TYPE];
 
 // ===== retry پاسخ ربات =====
@@ -100,12 +103,71 @@ function trimHistoryFiles(rows) {
     let used = 0;
     for (let i = rows.length - 1; i >= 0; i--) {
         rows[i].text = String(rows[i].text || '').replace(FILE_BLOCK_RE, (block, name) => {
-            if (used + block.length > MAX_HISTORY_FILE_CHARS) return `[فایل قدیمی‌تر: ${name} - دوباره فرستاده نشد]`;
+            const old = i < rows.length - RECENT_FILE_MESSAGES;
+            if (old || used + block.length > MAX_HISTORY_FILE_CHARS) return `[فایل در آرشیو: ${name}]`;
             used += block.length;
             return block;
         });
     }
     return rows;
+}
+
+// پیام فعلی به فایلی اشاره می‌کند؟
+const ARCHIVE_WORDS_RE = /(فایل|جزوه|پی\s?دی\s?اف|pdf|سند|عکس|تصویر|کدی که|اون کد|همون کد)/i;
+
+/**
+ * آرشیو: فایل/عکس/PDF قدیمی فقط وقتی دوباره برای ربات می‌رود که کاربر اسمش را ببرد
+ * یا به «فایل/جزوه/عکس» اشاره کند. چیزی که در همین پرامپت هست دوباره اضافه نمی‌شود.
+ */
+async function recallFromArchive(chatId, ownText, rows, sentAttachmentIds) {
+    const typed = String(ownText || '').replace(FILE_BLOCK_RE, '').toLowerCase();
+    if (!typed.trim()) return [];
+    const named = name => {
+        const base = String(name || '').toLowerCase().replace(/\.[a-z0-9]+$/, '');
+        return base.length >= 3 && typed.includes(base);
+    };
+    const generic = ARCHIVE_WORDS_RE.test(typed);
+    const parts = [];
+    const id = encodeURIComponent(chatId);
+
+    // فایل‌های متنی داخل خود پیام‌ها ذخیره‌اند
+    const textResp = await supaFetch(
+        `shared_chat_messages?chat_id=eq.${id}&role=eq.user&text=like.${encodeURIComponent('*<<<VC_FILE:*')}&select=id,text&order=id.desc&limit=10`
+    );
+    const textRows = textResp.ok ? await textResp.json() : [];
+    const files = [];
+    for (const row of Array.isArray(textRows) ? textRows : []) {
+        for (const m of String(row.text).matchAll(FILE_BLOCK_RE)) files.push({ id: row.id, name: m[1], block: m[0] });
+    }
+    const inPrompt = f => rows.some(r => r.id === f.id && r.text.includes(f.block));
+    let picked = files.filter(f => named(f.name));
+    if (!picked.length && generic && files.length) picked = [files[0]];
+    let used = 0;
+    for (const f of picked) {
+        if (inPrompt(f) || used + f.block.length > MAX_HISTORY_FILE_CHARS) continue;
+        used += f.block.length;
+        parts.push({ text: `[از آرشیو گفتگو]\n${f.block}` });
+    }
+
+    const attResp = await supaFetch(
+        `shared_chat_attachments?chat_id=eq.${id}&select=id,storage_path,content_type,file_name&order=id.desc&limit=10`
+    );
+    const atts = attResp.ok ? await attResp.json() : [];
+    const list = Array.isArray(atts) ? atts : [];
+    // اسم عکس‌ها معنی ندارد؛ فقط با کلمه‌ی «عکس/تصویر» برمی‌گردند
+    const wantsImage = /(عکس|تصویر)/.test(typed);
+    let att = list.find(a => named(a.file_name));
+    if (!att && generic && !picked.length) {
+        att = list.find(a => wantsImage ? a.content_type !== PDF_TYPE : a.content_type === PDF_TYPE);
+    }
+    if (att && !sentAttachmentIds.has(att.id)) {
+        const resp = await downloadFromStorage(att.storage_path);
+        if (resp.ok) {
+            const data = Buffer.from(await resp.arrayBuffer()).toString('base64');
+            parts.push({ text: `[از آرشیو گفتگو: ${att.file_name}]` }, { inlineData: { mimeType: att.content_type, data } });
+        }
+    }
+    return parts;
 }
 
 function pickSendable(all) {
@@ -294,6 +356,7 @@ const SHARED_CHAT_SYSTEM_TEXT =
     'سؤال چهارگزینه‌ای: {"q":"متن سؤال","options":["۱","۲","۳","۴"],"correct":"متن دقیق گزینه‌ی درست","why":"توضیح کوتاه"} (دقیقاً ۴ گزینه و جای گزینه‌ی درست متنوع باشد). ' +
     'سؤال تشریحی (فقط اگر خواسته شد): {"q":"متن سؤال","answer":"پاسخ نمونه"} بدون options. ' +
     'اگر تعداد نگفت ۵ سؤال بده. جواب‌ها را بیرون از بلوک ننویس.\n' +
+    '«[فایل در آرشیو: نام]» یعنی محتوای آن الان همراه پیام نیست؛ اگر لازمش داری از کاربر بخواه اسم فایل را بنویسد، نه اینکه دوباره بفرستدش.\n' +
     'وقتی پیام با <<<VC_REPLY:نام>>> شروع شده، یعنی کاربر به آن پیام ریپلای کرده. بلوک‌های <<<VC_FILE:نام>>> محتوای فایل ضمیمه‌ی کاربرند. این نشانه‌ها را در جوابت تکرار نکن.\n' +
     'هنگام پاسخ به گفتگوی مشترک، نتیجه‌ی سرچ را در پاسخ نهایی با زبان طبیعی و دقیق به کار ببر و لینک/منبع واقعی را از نتیجه‌ی ابزار حفظ کن.';
 
@@ -1890,7 +1953,7 @@ module.exports = async function handler(req, res) {
 
             try {
                 const historyResp = await supaFetch(
-                    `shared_chat_messages?chat_id=eq.${encodeURIComponent(chatId)}&select=id,role,sender_email,text&order=id.desc&limit=100`
+                    `shared_chat_messages?chat_id=eq.${encodeURIComponent(chatId)}&select=id,role,sender_email,text&order=id.desc&limit=${MAX_HISTORY_MESSAGES}`
                 );
                 const historyRowsDesc = await historyResp.json();
                 // از جدید به قدیم گرفتیم (تا limit روی «آخرین ۱۰۰ پیام» اعمال شود)؛ برای prompt برعکس می‌کنیم.
@@ -2088,7 +2151,7 @@ module.exports = async function handler(req, res) {
 
             try {
                 const historyResp = await supaFetch(
-                    `shared_chat_messages?chat_id=eq.${encodeURIComponent(chatId)}&select=id,role,sender_email,text&order=id.desc&limit=100`
+                    `shared_chat_messages?chat_id=eq.${encodeURIComponent(chatId)}&select=id,role,sender_email,text&order=id.desc&limit=${MAX_HISTORY_MESSAGES}`
                 );
                 const historyRowsDesc = await historyResp.json();
                 const historyRows = trimHistoryFiles(Array.isArray(historyRowsDesc) ? historyRowsDesc.reverse() : []);
@@ -2108,7 +2171,8 @@ module.exports = async function handler(req, res) {
                 for (const row of historyRows) {
                     for (const att of (attMap[row.id] || [])) allImages.push({ msgId: row.id, att });
                 }
-                const sendableImages = pickSendable(allImages);
+                const recentIds = new Set(historyRows.slice(-RECENT_FILE_MESSAGES).map(r => r.id));
+                const sendableImages = pickSendable(allImages.filter(x => recentIds.has(x.msgId)));
 
                 const historyForPrompt = [];
                 for (const row of historyRows) {
@@ -2129,6 +2193,11 @@ module.exports = async function handler(req, res) {
                         parts.push({ inlineData: { mimeType: att.contentType, data: b64 } });
                     }
                     historyForPrompt.push({ role: row.role === 'model' ? 'model' : 'user', parts });
+                }
+
+                const recalled = await recallFromArchive(chatId, text, historyRows, sendableImages);
+                if (recalled.length && historyForPrompt.length) {
+                    historyForPrompt[historyForPrompt.length - 1].parts.push(...recalled);
                 }
 
                 const chatModel = await getChatModel(chatId);
