@@ -66,16 +66,13 @@ const BOT_RETRY_DELAY_MS = 800;
 // فقط مدل‌های این لیست پذیرفته می‌شوند تا کاربر نتواند یک رشته‌ی دلخواه
 // را داخل URL درخواست Gemini بنشاند. اگر مدل‌های موردنظرت فرق دارند،
 // فقط همین لیست را عوض کن (اولین مورد پیش‌فرض است).
-// همان سه مدلی که چیپ انتخاب مدل در اپ (MainActivity modelOptions) نشان
-// می‌دهد. gemini-3.6-flash هم نگه داشته شده چون چت‌های مشترکی که قبل از
-// این فیچر ساخته شده‌اند در دیتابیس همین مقدار را دارند (default ستون).
+// همان دو مدلی که چیپ انتخاب مدل در اپ (MainActivity) نشان می‌دهد. چت‌های قدیمی
+// با هر مدل دیگری در دیتابیس، در getChatModel به پیش‌فرض برمی‌گردند.
 const ALLOWED_MODELS = [
-    'gemini-3.8-flash',        // Virtual Bot 1.7 - پیش‌فرض اپ
-    'gemini-3.5-flash-lite',   // Virtual Bot 1.1
-    'gemini-3.1-pro-preview',  // Virtual Bot 1.3
-    'gemini-3.6-flash'         // قدیمی (سازگاری با چت‌های قبلی)
+    'gemini-helium',           // Virtual Bot 1.9 - پیش‌فرض
+    'gemini-3.5-flash-lite'    // Virtual Bot 1.1
 ];
-const DEFAULT_MODEL = 'gemini-3.8-flash';
+const DEFAULT_MODEL = 'gemini-helium';
 
 function setCors(res) {
     res.setHeader('Access-Control-Allow-Origin', ALLOWED_ORIGIN);
@@ -260,10 +257,11 @@ const SHARED_CHAT_SYSTEM_TEXT =
 // برای همین جواب سؤال‌های زمانی/وب‌سرچ ضعیف‌تر از چت عادی بود.
 // نام‌ها همان چیزی‌اند که چیپ انتخاب مدل در اپ نشان می‌دهد (MainActivity modelOptions).
 const SHARED_MODEL_DISPLAY_NAMES = {
+    'gemini-helium': 'Virtual Bot 1.9',
     'gemini-3.5-flash-lite': 'Virtual Bot 1.1',
-    'gemini-3.6-flash': 'Virtual Bot 1.6',
-    'gemini-3.8-flash': 'Virtual Bot 1.7',
-    'gemini-3.1-pro-preview': 'Virtual Bot 1.3'
+    // مدل‌های پشتیبان وقتی helium در دسترس نیست؛ برای کاربر همان 1.9 است.
+    'gemini-4-hydrogen': 'Virtual Bot 1.9',
+    'gemini-3.6-flash': 'Virtual Bot 1.9'
 };
 
 function buildSharedSystemText(modelName) {
@@ -1322,9 +1320,8 @@ async function streamBotReplyWithModel(historyForPrompt, model, onChunk, externa
 // امتحان می‌شوند. چت عادی همین کار را می‌کرد ولی چت مشترک نه، برای همین با
 // «This model is currently experiencing high demand» کاملاً از کار می‌افتاد.
 const SHARED_MODEL_FALLBACKS = {
-    'gemini-3.8-flash': ['gemini-3.6-flash', 'gemini-3.5-flash-lite'],
-    'gemini-3.6-flash': ['gemini-3.5-flash-lite'],
-    'gemini-3.1-pro-preview': ['gemini-3.6-flash', 'gemini-3.5-flash-lite']
+    // همان زنجیره‌ی api/chat.js
+    'gemini-helium': ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.6-flash']
 };
 
 async function streamBotReply(historyForPrompt, model, onChunk, externalSignal, onStep) {
@@ -1557,6 +1554,7 @@ module.exports = async function handler(req, res) {
             // ایمیل سازنده را برای اعضا نفرست؛ فقط بگو «این کاربر سازنده است یا نه».
             const items = (Array.isArray(chats) ? chats : []).map(({ owner_email, ...c }) => ({
                 ...c,
+                model: ALLOWED_MODELS.includes(c.model) ? c.model : DEFAULT_MODEL,
                 is_owner: String(owner_email || '').toLowerCase() === email
             }));
             return res.status(200).json({ items });
@@ -1646,7 +1644,7 @@ module.exports = async function handler(req, res) {
                 body: JSON.stringify([{ chat_id: chatId, email, joined_at: Date.now() }])
             });
 
-            return res.status(200).json({ chatId, title: findRows[0].title, model: findRows[0].model || DEFAULT_MODEL });
+            return res.status(200).json({ chatId, title: findRows[0].title, model: ALLOWED_MODELS.includes(findRows[0].model) ? findRows[0].model : DEFAULT_MODEL });
         }
 
         // ===== POST action=upload: آپلود یک عکس به Supabase Storage (فقط اعضا) =====
@@ -1750,7 +1748,7 @@ module.exports = async function handler(req, res) {
             const validAttachments = [];
             for (const att of rawAttachments) {
                 const path = String(att?.path || '');
-                if (!path.startsWith(requiredPrefix) || path.includes('..')) {
+                if (!path.startsWith(requiredPrefix) || !/^\d+_[0-9a-f]{8}_[\w.\-]+$/.test(path.slice(requiredPrefix.length))) {
                     return res.status(400).json({ error: 'مسیر عکس نامعتبر است.' });
                 }
                 // وجود فایل واقعی در Storage را تأیید کن (و نوع/حجم را از خود
@@ -1911,7 +1909,7 @@ module.exports = async function handler(req, res) {
             const validAttachments = [];
             for (const att of rawAttachments) {
                 const path = String(att?.path || '');
-                if (!path.startsWith(requiredPrefix) || path.includes('..')) {
+                if (!path.startsWith(requiredPrefix) || !/^\d+_[0-9a-f]{8}_[\w.\-]+$/.test(path.slice(requiredPrefix.length))) {
                     return res.status(400).json({ error: 'مسیر عکس نامعتبر است.' });
                 }
                 const headResp = await downloadFromStorage(path);
