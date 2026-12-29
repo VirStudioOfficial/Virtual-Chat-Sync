@@ -1364,7 +1364,9 @@ async function streamBotReplyWithModel(historyForPrompt, model, onChunk, externa
 // «This model is currently experiencing high demand» کاملاً از کار می‌افتاد.
 const SHARED_MODEL_FALLBACKS = {
     // همان زنجیره‌ی api/chat.js
-    'gemini-helium': ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.6-flash']
+    'gemini-helium': ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.6-flash'],
+    // 1.1 هم وقتی شلوغ است (503) سراغ مدل‌های دیگر می‌رود
+    'gemini-3.5-flash-lite': ['gemini-3.6-flash', 'gemini-helium', 'gemini-4-hydrogen']
 };
 
 async function streamBotReply(historyForPrompt, model, onChunk, externalSignal, onStep) {
