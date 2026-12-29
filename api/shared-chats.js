@@ -39,6 +39,13 @@ const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 
 const MAX_SHARED_CHATS_PER_USER = 50; // سقف امنیتی مشابه MAX_CHATS_PER_USER در api/chats.js
 const MAX_MESSAGE_CHARS = 8000;
+// پیامی که فایل متنی ضمیمه دارد (بلوک <<<VC_FILE>>> از اپ) سقف بزرگ‌تری دارد
+const MAX_MESSAGE_WITH_FILES_CHARS = 120000;
+// مجموع متن فایل‌هایی که از تاریخچه کامل برای ربات می‌رود (از جدید به قدیم)
+const MAX_HISTORY_FILE_CHARS = 200000;
+// پاسخ ورسل سقف حدود 4.5MB دارد؛ بقیه‌ی پیام‌ها با poll بعدی می‌آیند
+const MAX_POLL_BYTES = 3 * 1000 * 1000;
+const FILE_BLOCK_RE = /<<<VC_FILE:([^\n]*)>>>\n[\s\S]*?\n<<<VC_END_FILE>>>/g;
 const MAX_MESSAGES_PER_POLL = 200;
 const LOCK_STALE_MS = 90 * 1000; // اگر قفل قدیمی‌تر از این بود، یعنی درخواست قبلی هنگ/کرش کرده - نادیده‌اش می‌گیریم
 
@@ -52,6 +59,11 @@ const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif
 // فقط عکس‌های این‌قدر پیام اخیر برای ربات فرستاده می‌شود؛ وگرنه با یک
 // چت پر از عکس، حجم درخواست به Gemini (و زمان پاسخ) بی‌رویه بالا می‌رود.
 const MAX_IMAGES_TO_BOT = 6;
+// PDF با base64 از سقف بدنه‌ی ورسل رد نشود
+const PDF_TYPE = 'application/pdf';
+const MAX_PDF_SIZE = 3 * 1024 * 1024;
+const MAX_PDFS_TO_BOT = 2;
+const ALLOWED_UPLOAD_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', PDF_TYPE];
 
 // ===== retry پاسخ ربات =====
 // کل بودجه باید از تایم‌اوت خواندن کلاینت (۳۰ثانیه در SharedChatApiClient) و
@@ -73,6 +85,30 @@ const ALLOWED_MODELS = [
     'gemini-3.5-flash-lite'    // Virtual Bot 1.1
 ];
 const DEFAULT_MODEL = 'gemini-helium';
+
+function isTooLong(text) {
+    const typed = text.replace(FILE_BLOCK_RE, '');
+    return typed.length > MAX_MESSAGE_CHARS || text.length > MAX_MESSAGE_WITH_FILES_CHARS;
+}
+
+// فایل‌های قدیمی‌تر از سقف، در پرامپت فقط با اسمشان می‌آیند (دیتابیس دست‌نخورده می‌ماند)
+function trimHistoryFiles(rows) {
+    let used = 0;
+    for (let i = rows.length - 1; i >= 0; i--) {
+        rows[i].text = String(rows[i].text || '').replace(FILE_BLOCK_RE, (block, name) => {
+            if (used + block.length > MAX_HISTORY_FILE_CHARS) return `[فایل قدیمی‌تر: ${name} - دوباره فرستاده نشد]`;
+            used += block.length;
+            return block;
+        });
+    }
+    return rows;
+}
+
+function pickSendable(all) {
+    const images = all.filter(x => x.att.contentType !== PDF_TYPE).slice(-MAX_IMAGES_TO_BOT);
+    const pdfs = all.filter(x => x.att.contentType === PDF_TYPE).slice(-MAX_PDFS_TO_BOT);
+    return new Set([...images, ...pdfs].map(x => x.att.id));
+}
 
 function setCors(res) {
     res.setHeader('Access-Control-Allow-Origin', ALLOWED_ORIGIN);
@@ -250,6 +286,11 @@ const SHARED_CHAT_SYSTEM_TEXT =
     'قالب‌بندی پیشرفته (فقط وقتی واقعاً لازم است): ایتالیک با *متن* یا _متن_؛ خط‌خورده با ~~متن~~؛ لینک واقعی با [متن](https://...)؛ جدول فقط برای داده‌ی جدولی.\n' +
     'برای یک اسم یا مفهوم کوتاه و مهم، نه جمله، می‌توانی از برچسب تزئینی {{entity:نام}} استفاده کنی؛ فقط وقتی واقعاً به خوانایی کمک می‌کند و زیاده‌روی نکن.\n' +
     'برای اطلاعات به‌روز، قیمت، اخبار، رویدادها یا چیزی که ممکن است بعد از زمان آموزش مدل تغییر کرده باشد، از ابزار web_search استفاده کن. برای سؤال ثابت و عمومی سرچ نکن. قبل از ابزار هیچ مقدمه‌ای برای کاربر نساز. برای هر سؤال معمولاً یک سرچ کافی است و سرچ تکراری فقط وقتی مجاز است که نتیجه‌ی اول واقعاً ناکافی/نامرتبط باشد.\n' +
+    'آزمون: فقط وقتی کاربر آزمون، کوییز یا امتحان‌گرفتن خواست، سؤال‌ها را داخل یک بلوک کد با زبان quiz بده که محتوایش فقط یک آرایه‌ی JSON معتبر است. ' +
+    'سؤال چهارگزینه‌ای: {"q":"متن سؤال","options":["۱","۲","۳","۴"],"correct":"متن دقیق گزینه‌ی درست","why":"توضیح کوتاه"} (دقیقاً ۴ گزینه و جای گزینه‌ی درست متنوع باشد). ' +
+    'سؤال تشریحی (فقط اگر خواسته شد): {"q":"متن سؤال","answer":"پاسخ نمونه"} بدون options. ' +
+    'اگر تعداد نگفت ۵ سؤال بده. جواب‌ها را بیرون از بلوک ننویس.\n' +
+    'وقتی پیام با <<<VC_REPLY:نام>>> شروع شده، یعنی کاربر به آن پیام ریپلای کرده. بلوک‌های <<<VC_FILE:نام>>> محتوای فایل ضمیمه‌ی کاربرند. این نشانه‌ها را در جوابت تکرار نکن.\n' +
     'هنگام پاسخ به گفتگوی مشترک، نتیجه‌ی سرچ را در پاسخ نهایی با زبان طبیعی و دقیق به کار ببر و لینک/منبع واقعی را از نتیجه‌ی ابزار حفظ کن.';
 
 // ===== هم‌راستاسازی پرامپت با pages/api/chat.js =====
@@ -1165,6 +1206,7 @@ async function streamBotReplyWithModel(historyForPrompt, model, onChunk, externa
     const lastUserText = (lastUserTurn?.parts || [])
         .map(p => p?.text || '')
         .join(' ')
+        .replace(FILE_BLOCK_RE, '')
         .replace(/^\[[^\]]*\]:\s*/, ''); // برچسب «[نام]:» جزو پیام نیست
     const searchIntent = looksLikeWebSearchIntent(lastUserText);
     let accumulatedAnswer = '';
@@ -1530,7 +1572,14 @@ module.exports = async function handler(req, res) {
                     `shared_chat_messages?chat_id=eq.${encodeURIComponent(chatId)}&id=gt.${since}&select=*&order=id.asc&limit=${MAX_MESSAGES_PER_POLL}`
                 );
                 const messages = await msgsResp.json();
-                const list = Array.isArray(messages) ? messages : [];
+                const all = Array.isArray(messages) ? messages : [];
+                const list = [];
+                let bytes = 0;
+                for (const m of all) {
+                    bytes += Buffer.byteLength(String(m.text || ''));
+                    if (list.length && bytes > MAX_POLL_BYTES) break;
+                    list.push(m);
+                }
                 const attMap = await fetchAttachmentsForMessages(list.map(m => m.id));
                 for (const m of list) m.attachments = attMap[m.id] || [];
                 return res.status(200).json({ messages: await presentMessages(chatId, list, email) });
@@ -1664,13 +1713,16 @@ module.exports = async function handler(req, res) {
             if (!base64 || typeof base64 !== 'string') {
                 return res.status(400).json({ error: 'محتوای عکس (base64) خالی است.' });
             }
-            if (!ALLOWED_IMAGE_TYPES.includes(contentType)) {
-                return res.status(415).json({ error: 'فقط عکس (PNG، JPEG، WebP، GIF) مجاز است.' });
+            if (!ALLOWED_UPLOAD_TYPES.includes(contentType)) {
+                return res.status(415).json({ error: 'فقط عکس (PNG، JPEG، WebP، GIF) یا PDF مجاز است.' });
             }
             // پیشوند data:...;base64, اگر بود حذف می‌شود
             const buffer = Buffer.from(base64.split(',').pop(), 'base64');
             if (!buffer.length) {
                 return res.status(400).json({ error: 'محتوای عکس خالی یا نامعتبر است.' });
+            }
+            if (contentType === PDF_TYPE && buffer.length > MAX_PDF_SIZE) {
+                return res.status(413).json({ error: 'حجم PDF بیشتر از ۳ مگابایت است.' });
             }
             if (buffer.length > MAX_UPLOAD_SIZE) {
                 return res.status(413).json({ error: `حجم عکس بیشتر از ${MAX_UPLOAD_SIZE / (1024 * 1024)} مگابایت مجاز است.` });
@@ -1732,11 +1784,11 @@ module.exports = async function handler(req, res) {
             if (!chatId || (!text && !rawAttachments.length)) {
                 return res.status(400).json({ error: 'chatId یا (text/attachments) مشخص نشده.' });
             }
-            if (text.length > MAX_MESSAGE_CHARS) {
-                return res.status(413).json({ error: `پیام نباید بیشتر از ${MAX_MESSAGE_CHARS} کاراکتر باشد.` });
+            if (isTooLong(text)) {
+                return res.status(413).json({ error: `پیام خیلی بلند است (متن حداکثر ${MAX_MESSAGE_CHARS} کاراکتر).` });
             }
             if (rawAttachments.length > MAX_ATTACHMENTS_PER_MESSAGE) {
-                return res.status(413).json({ error: `حداکثر ${MAX_ATTACHMENTS_PER_MESSAGE} عکس در هر پیام مجاز است.` });
+                return res.status(413).json({ error: `حداکثر ${MAX_ATTACHMENTS_PER_MESSAGE} فایل در هر پیام مجاز است.` });
             }
             if (!(await isParticipant(chatId, email))) {
                 return res.status(403).json({ error: 'عضو این گفتگوی مشترک نیستی.' });
@@ -1760,7 +1812,7 @@ module.exports = async function handler(req, res) {
                 }
                 const bytes = Buffer.from(await headResp.arrayBuffer());
                 const realType = (headResp.headers.get('content-type') || '').split(';')[0].trim();
-                if (!ALLOWED_IMAGE_TYPES.includes(realType) || bytes.length > MAX_UPLOAD_SIZE) {
+                if (!ALLOWED_UPLOAD_TYPES.includes(realType) || bytes.length > (realType === PDF_TYPE ? MAX_PDF_SIZE : MAX_UPLOAD_SIZE)) {
                     return res.status(400).json({ error: 'یکی از عکس‌ها نامعتبر است.' });
                 }
                 validAttachments.push({
@@ -1828,7 +1880,7 @@ module.exports = async function handler(req, res) {
                 );
                 const historyRowsDesc = await historyResp.json();
                 // از جدید به قدیم گرفتیم (تا limit روی «آخرین ۱۰۰ پیام» اعمال شود)؛ برای prompt برعکس می‌کنیم.
-                const historyRows = Array.isArray(historyRowsDesc) ? historyRowsDesc.reverse() : [];
+                const historyRows = trimHistoryFiles(Array.isArray(historyRowsDesc) ? historyRowsDesc.reverse() : []);
                 // به‌جای ایمیل، نام نمایشی در پرامپت (تا مدل ایمیل کسی را در جواب لو ندهد).
                 const promptNames = await resolveDisplayNames(chatId, historyRows.map(r => r.sender_email));
 
@@ -1839,19 +1891,19 @@ module.exports = async function handler(req, res) {
                 for (const row of historyRows) {
                     for (const att of (attMap[row.id] || [])) allImages.push({ msgId: row.id, att });
                 }
-                const sendableImages = new Set(allImages.slice(-MAX_IMAGES_TO_BOT).map(x => x.att.id));
+                const sendableImages = pickSendable(allImages);
 
                 const historyForPrompt = [];
                 for (const row of historyRows) {
                     const parts = [];
                     const label = row.role === 'user' && row.sender_email ? `[${promptNames[String(row.sender_email).toLowerCase()] || 'کاربر'}]: ` : '';
                     const rowAtts = attMap[row.id] || [];
-                    const bodyText = (row.text || '') + (rowAtts.length && !row.text ? '(عکس فرستاده شد)' : '');
+                    const bodyText = (row.text || '') + (rowAtts.length && !row.text ? '(پیوست فرستاده شد)' : '');
                     parts.push({ text: `${label}${bodyText}` });
 
                     for (const att of rowAtts) {
                         if (!sendableImages.has(att.id)) {
-                            parts.push({ text: '[عکس قدیمی‌تر - برای صرفه‌جویی در حجم، دوباره فرستاده نشد]' });
+                            parts.push({ text: '[پیوست قدیمی‌تر - برای صرفه‌جویی در حجم، دوباره فرستاده نشد]' });
                             continue;
                         }
                         const imgResp = await downloadFromStorage(att.path);
@@ -1896,11 +1948,11 @@ module.exports = async function handler(req, res) {
             if (!chatId || (!text && !rawAttachments.length)) {
                 return res.status(400).json({ error: 'chatId یا (text/attachments) مشخص نشده.' });
             }
-            if (text.length > MAX_MESSAGE_CHARS) {
-                return res.status(413).json({ error: `پیام نباید بیشتر از ${MAX_MESSAGE_CHARS} کاراکتر باشد.` });
+            if (isTooLong(text)) {
+                return res.status(413).json({ error: `پیام خیلی بلند است (متن حداکثر ${MAX_MESSAGE_CHARS} کاراکتر).` });
             }
             if (rawAttachments.length > MAX_ATTACHMENTS_PER_MESSAGE) {
-                return res.status(413).json({ error: `حداکثر ${MAX_ATTACHMENTS_PER_MESSAGE} عکس در هر پیام مجاز است.` });
+                return res.status(413).json({ error: `حداکثر ${MAX_ATTACHMENTS_PER_MESSAGE} فایل در هر پیام مجاز است.` });
             }
             if (!(await isParticipant(chatId, email))) {
                 return res.status(403).json({ error: 'عضو این گفتگوی مشترک نیستی.' });
@@ -1919,7 +1971,7 @@ module.exports = async function handler(req, res) {
                 }
                 const bytes = Buffer.from(await headResp.arrayBuffer());
                 const realType = (headResp.headers.get('content-type') || '').split(';')[0].trim();
-                if (!ALLOWED_IMAGE_TYPES.includes(realType) || bytes.length > MAX_UPLOAD_SIZE) {
+                if (!ALLOWED_UPLOAD_TYPES.includes(realType) || bytes.length > (realType === PDF_TYPE ? MAX_PDF_SIZE : MAX_UPLOAD_SIZE)) {
                     return res.status(400).json({ error: 'یکی از عکس‌ها نامعتبر است.' });
                 }
                 validAttachments.push({
@@ -2015,7 +2067,7 @@ module.exports = async function handler(req, res) {
                     `shared_chat_messages?chat_id=eq.${encodeURIComponent(chatId)}&select=id,role,sender_email,text&order=id.desc&limit=100`
                 );
                 const historyRowsDesc = await historyResp.json();
-                const historyRows = Array.isArray(historyRowsDesc) ? historyRowsDesc.reverse() : [];
+                const historyRows = trimHistoryFiles(Array.isArray(historyRowsDesc) ? historyRowsDesc.reverse() : []);
                 // به‌جای ایمیل، نام نمایشی در پرامپت (تا مدل ایمیل کسی را در جواب لو ندهد).
                 const promptNames = await resolveDisplayNames(chatId, historyRows.map(r => r.sender_email));
 
@@ -2024,19 +2076,19 @@ module.exports = async function handler(req, res) {
                 for (const row of historyRows) {
                     for (const att of (attMap[row.id] || [])) allImages.push({ msgId: row.id, att });
                 }
-                const sendableImages = new Set(allImages.slice(-MAX_IMAGES_TO_BOT).map(x => x.att.id));
+                const sendableImages = pickSendable(allImages);
 
                 const historyForPrompt = [];
                 for (const row of historyRows) {
                     const parts = [];
                     const label = row.role === 'user' && row.sender_email ? `[${promptNames[String(row.sender_email).toLowerCase()] || 'کاربر'}]: ` : '';
                     const rowAtts = attMap[row.id] || [];
-                    const bodyText = (row.text || '') + (rowAtts.length && !row.text ? '(عکس فرستاده شد)' : '');
+                    const bodyText = (row.text || '') + (rowAtts.length && !row.text ? '(پیوست فرستاده شد)' : '');
                     parts.push({ text: `${label}${bodyText}` });
 
                     for (const att of rowAtts) {
                         if (!sendableImages.has(att.id)) {
-                            parts.push({ text: '[عکس قدیمی‌تر - برای صرفه‌جویی در حجم، دوباره فرستاده نشد]' });
+                            parts.push({ text: '[پیوست قدیمی‌تر - برای صرفه‌جویی در حجم، دوباره فرستاده نشد]' });
                             continue;
                         }
                         const imgResp = await downloadFromStorage(att.path);
