@@ -49,6 +49,10 @@ const FILE_BLOCK_RE = /<<<VC_FILE:([^\n]*)>>>\n[\s\S]*?\n<<<VC_END_FILE>>>/g;
 const MAX_MESSAGES_PER_POLL = 200;
 const LOCK_STALE_MS = 90 * 1000; // اگر قفل قدیمی‌تر از این بود، یعنی درخواست قبلی هنگ/کرش کرده - نادیده‌اش می‌گیریم
 
+// صف پاسخ: نفر دوم حداکثر این‌قدر منتظر تمام شدن جواب نفر اول می‌ماند
+const QUEUE_WAIT_MS = 30 * 1000;
+const QUEUE_RETRY_MS = 1000;
+
 // ===== عکس در چت مشترک (Supabase Storage) =====
 // از همان باکت چت‌های شخصی استفاده می‌کنیم ولی زیر پیشوند جدا (shared/)
 // تا هیچ تداخلی با مسیرهای <email>/<chatId>/... در api/chats.js نباشد.
@@ -1407,6 +1411,14 @@ async function acquireLock(chatId, byEmail) {
     return resp.ok; // 201 یعنی قفل گرفته شد؛ 409 (unique violation) یعنی یکی دیگر مشغول است
 }
 
+async function isChatBusy(chatId) {
+    const resp = await supaFetch(
+        `shared_chat_locks?chat_id=eq.${encodeURIComponent(chatId)}&locked_at=gte.${Date.now() - LOCK_STALE_MS}&select=chat_id`
+    );
+    const rows = resp.ok ? await resp.json() : [];
+    return Array.isArray(rows) && rows.length > 0;
+}
+
 async function releaseLock(chatId) {
     await supaFetch(`shared_chat_locks?chat_id=eq.${encodeURIComponent(chatId)}`, { method: 'DELETE' });
 }
@@ -1584,7 +1596,7 @@ module.exports = async function handler(req, res) {
                 }
                 const attMap = await fetchAttachmentsForMessages(list.map(m => m.id));
                 for (const m of list) m.attachments = attMap[m.id] || [];
-                return res.status(200).json({ messages: await presentMessages(chatId, list, email) });
+                return res.status(200).json({ messages: await presentMessages(chatId, list, email), busy: await isChatBusy(chatId) });
             }
 
             // لیست چت‌هایی که کاربر عضوشان است - از participants شروع
@@ -2058,7 +2070,17 @@ module.exports = async function handler(req, res) {
             // که قبلاً از فیلد "message" در پاسخ غیر-استریمی می‌خواند.
             sendEvent({ userMessage: await presentMessage(chatId, userMsg, email) });
 
-            const gotLock = await acquireLock(chatId, email);
+            // صف: اگر ربات مشغول جواب دادن به نفر قبلی است، صبر می‌کنیم تا نوبت این پیام برسد
+            let gotLock = await acquireLock(chatId, email);
+            if (!gotLock) {
+                sendEvent({ queued: true });
+                const deadline = Date.now() + QUEUE_WAIT_MS;
+                while (!gotLock && Date.now() < deadline && !clientAbortController.signal.aborted) {
+                    await new Promise(r => setTimeout(r, QUEUE_RETRY_MS));
+                    gotLock = await acquireLock(chatId, email);
+                }
+                if (gotLock) sendEvent({ queued: false });
+            }
             if (!gotLock) {
                 sendEvent({ done: true, botPending: true });
                 return res.end();
@@ -2070,6 +2092,14 @@ module.exports = async function handler(req, res) {
                 );
                 const historyRowsDesc = await historyResp.json();
                 const historyRows = trimHistoryFiles(Array.isArray(historyRowsDesc) ? historyRowsDesc.reverse() : []);
+                // هر نفر جواب خودش را می‌گیرد: پیام‌های بعد از این پیام هنوز در صف‌اند،
+                // و خود این پیام باید آخرین نوبت پرامپت باشد (بعد از جواب نفر قبلی).
+                for (let i = historyRows.length - 1; i >= 0; i--) {
+                    const row = historyRows[i];
+                    if (row.role === 'user' && row.id > userMsg.id) historyRows.splice(i, 1);
+                }
+                const ownIndex = historyRows.findIndex(r => r.id === userMsg.id);
+                if (ownIndex >= 0) historyRows.push(...historyRows.splice(ownIndex, 1));
                 // به‌جای ایمیل، نام نمایشی در پرامپت (تا مدل ایمیل کسی را در جواب لو ندهد).
                 const promptNames = await resolveDisplayNames(chatId, historyRows.map(r => r.sender_email));
 
